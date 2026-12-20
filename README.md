@@ -64,3 +64,23 @@ speedup: 4.20x (cycle), 15.61x (instr)
 
 - vsew≠32 时报 illegal instruction（按设计约束）；未覆盖 vstart/vm 边角与 LMUL>1 场景的系统测试
 - 下一步：接入 LLM int8 推理内核（GPT-2 全连接/注意力层）测量端到端加速，对标 nanhu-vdot 论文（arXiv:2409.00661）的 +30%
+
+## 补充基准（2026-12-20 晚）
+
+### RVV-1.0 公平基线（vdot-bench-rvv：vsext.vf4 + vmacc.vv 规范写法）
+```
+correctness: OK
+rvv   : 80027 cycles, 113457 instrs, IPC 1.417
+scalar: 78819 cycles, 287215 instrs, IPC 3.643
+vdot vs RVV = 4.28x (cycle) / 6.17x (instr)
+```
+
+### 端到端量化 Linear 层（llm-layer：int8 权重 × int32 累加 × 移位反量化，含胶水）
+```
+correctness: OK (三路径一致)
+vdot  : 12787 cycles, 14681 instrs
+rvv   : 64197 cycles, 91893 instrs
+scalar: 63746 cycles, 230548 instrs
+e2e: vdot/scalar = 4.98x, vdot/rvv = 5.02x
+```
+关键发现：RVV-1.0 规范写法周期上与标量打平（加宽链 vle8→vsext→vmacc 依赖串行是 ISA 结构性瓶颈）。
