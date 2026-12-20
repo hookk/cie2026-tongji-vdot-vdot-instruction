@@ -1,0 +1,83 @@
+diff --git a/src/isa/riscv64/include/isa-all-instr.h b/src/isa/riscv64/include/isa-all-instr.h
+index 2f18ca1..1720002 100644
+--- a/src/isa/riscv64/include/isa-all-instr.h
++++ b/src/isa/riscv64/include/isa-all-instr.h
+@@ -175,6 +175,7 @@
+   f(vmnor) f(vmxnor) f(vdivu) f(vdiv) f(vremu) \
+   f(vrem) f(vmulhu) f(vmul) f(vmulhsu) f(vmulh) \
+   f(vmadd) f(vnmsub) f(vmacc) f(vnmsac) f(vwaddu) \
++  f(vdot) \
+   f(vwadd) f(vwsub) f(vwsubu) f(vwaddu_w) f(vwadd_w) \
+   f(vwsubu_w) f(vwsub_w) f(vwmulu) f(vwmulsu) \
+   f(vwmul) f(vwmaccu) f(vwmacc) f(vwmaccsu) \
+diff --git a/src/isa/riscv64/instr/rvv/decode.h b/src/isa/riscv64/instr/rvv/decode.h
+index ee7618e..1c26af7 100644
+--- a/src/isa/riscv64/instr/rvv/decode.h
++++ b/src/isa/riscv64/instr/rvv/decode.h
+@@ -352,6 +352,7 @@ def_THelper(vopmvv) {
+   def_INSTR_TAB("101001 ? ????? ????? ??? ????? ????? ??", vmadd);
+   def_INSTR_TAB("101011 ? ????? ????? ??? ????? ????? ??", vnmsub);
+   def_INSTR_TAB("101101 ? ????? ????? ??? ????? ????? ??", vmacc);
++  def_INSTR_TAB("111110 ? ????? ????? ??? ????? ????? ??", vdot);
+   def_INSTR_TAB("101111 ? ????? ????? ??? ????? ????? ??", vnmsac);
+ 
+   def_INSTR_TAB("110000 ? ????? ????? ??? ????? ????? ??", vwaddu);
+@@ -396,6 +397,7 @@ def_THelper(vopmvx) {
+   def_INSTR_TAB("101001 ? ????? ????? ??? ????? ????? ??", vmadd);
+   def_INSTR_TAB("101011 ? ????? ????? ??? ????? ????? ??", vnmsub);
+   def_INSTR_TAB("101101 ? ????? ????? ??? ????? ????? ??", vmacc);
++  def_INSTR_TAB("111110 ? ????? ????? ??? ????? ????? ??", vdot);
+   def_INSTR_TAB("101111 ? ????? ????? ??? ????? ????? ??", vnmsac);
+ 
+   def_INSTR_TAB("110000 ? ????? ????? ??? ????? ????? ??", vwaddu);
+diff --git a/src/isa/riscv64/instr/rvv/vcompute.h b/src/isa/riscv64/instr/rvv/vcompute.h
+index 2bcb6aa..185e8cb 100644
+--- a/src/isa/riscv64/instr/rvv/vcompute.h
++++ b/src/isa/riscv64/instr/rvv/vcompute.h
+@@ -869,6 +869,46 @@ def_EHelper(vmacc) {
+   ARITH(MACC, SIGNED)
+ }
+ 
++// vdot.vv vd, vs2, vs1 (custom, XiangShan VDot extension)
++// Semantics (vsew must be e32):
++//   vd[k] (int32) += sum_{j=0..3} int8(vs2[4k+j]) * int8(vs1[4k+j])
++// Sources are read as 32-bit words (same element view as vd) and the four
++// int8 lanes are extracted in software, matching the RTL VDot64b unit.
++def_EHelper(vdot) {
++  require_vector(true);
++  if (vtype->vsew != 2) {  // SEW must be e32 (vsew encoding: 0=e8,1=e16,2=e32)
++    longjmp_exception(EX_II);
++  }
++  vector_vvv_check(s, true);
++  check_vstart_exception(s);
++  if (check_vstart_ignore(s)) {
++    vp_set_dirty();
++    return;
++  }
++  for (word_t idx = vstart->val; idx < vl->val; idx++) {
++    rtlreg_t mask = get_mask(0, idx);
++    if (s->vm == 0 && mask == 0) {
++      if (RVV_AGNOSTIC && vtype->vma) {
++        set_vreg(id_dest->reg, idx, (uint64_t)-1, vtype->vsew, vtype->vlmul, 1);
++      }
++      continue;
++    }
++    rtlreg_t x = 0, y = 0, old = 0;
++    get_vreg(id_src->reg,  idx, &x,   vtype->vsew, vtype->vlmul, 0, 1);  // vs1 word
++    get_vreg(id_src2->reg, idx, &y,   vtype->vsew, vtype->vlmul, 0, 1);  // vs2 word
++    get_vreg(id_dest->reg, idx, &old, vtype->vsew, vtype->vlmul, 1, 1);  // old vd
++    int64_t acc = (int32_t)old;
++    for (int j = 0; j < 4; j++) {
++      int8_t a = (int8_t)((x >> (8 * j)) & 0xff);
++      int8_t b = (int8_t)((y >> (8 * j)) & 0xff);
++      acc += (int64_t)a * b;
++    }
++    rtlreg_t res = (uint32_t)((int32_t)acc);  // wrap to int32 like RTL
++    set_vreg(id_dest->reg, idx, res, vtype->vsew, vtype->vlmul, 1);
++  }
++  vp_set_dirty();
++}
++
+ def_EHelper(vnmsac) {
+   ARITH(NMSAC, SIGNED)
+ }

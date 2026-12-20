@@ -1,0 +1,105 @@
+diff --git a/difftest b/difftest
+--- a/difftest
++++ b/difftest
+@@ -1 +1 @@
+-Subproject commit 62e4540c03c03aa947bdb67f4b6bf66f1a29c5d0
++Subproject commit 62e4540c03c03aa947bdb67f4b6bf66f1a29c5d0-dirty
+diff --git a/rocket-chip b/rocket-chip
+--- a/rocket-chip
++++ b/rocket-chip
+@@ -1 +1 @@
+-Subproject commit bea0af5d855a871699b907c1988961141bbf28e7
++Subproject commit bea0af5d855a871699b907c1988961141bbf28e7-dirty
+diff --git a/src/main/scala/xiangshan/backend/decode/VecDecoder.scala b/src/main/scala/xiangshan/backend/decode/VecDecoder.scala
+index 3764191..67b7cf1 100644
+--- a/src/main/scala/xiangshan/backend/decode/VecDecoder.scala
++++ b/src/main/scala/xiangshan/backend/decode/VecDecoder.scala
+@@ -380,6 +380,7 @@ object VecDecoder extends DecodeConstants {
+     VID_V        -> OPMVV(T, FuType.vipu, VipuType.vid_v, F, T, F, UopSplitType.VEC_MVV, src1 = SrcType.no, src2 = SrcType.no), // vid.v vd, vm
+     VIOTA_M      -> OPMVV(T, FuType.vipu, VipuType.viota_m, F, T, F, UopSplitType.VEC_MVV, src1 = SrcType.no), // viota.m vd, vs2, vm
+ 
++    VDOT_VV      -> OPMVV(T, FuType.vimac, VimacType.vdot, F, T, F, UopSplitType.VEC_VVV),
+     VMACC_VV     -> OPMVV(T, FuType.vimac, VimacType.vmacc, F, T, F, UopSplitType.VEC_VVV),
+     VMADD_VV     -> OPMVV(T, FuType.vimac, VimacType.vmadd, F, T, F, UopSplitType.VEC_VVV),
+     VMAND_MM     -> OPMVV(T, FuType.vialuF, VialuFixType.vmand_mm, F, T, F, UopSplitType.dummy),
+diff --git a/src/main/scala/xiangshan/backend/fu/wrapper/VIMacU.scala b/src/main/scala/xiangshan/backend/fu/wrapper/VIMacU.scala
+index 27eb801..54b2b3f 100644
+--- a/src/main/scala/xiangshan/backend/fu/wrapper/VIMacU.scala
++++ b/src/main/scala/xiangshan/backend/fu/wrapper/VIMacU.scala
+@@ -14,6 +14,7 @@ import yunsuan.encoding.Opcode.VimacOpcode
+ import yunsuan.encoding.{VdType, Vs1IntType, Vs2IntType}
+ import yunsuan.{OpType, VimacType}
+ import yunsuan.vector.mac.VIMac64b
++import yunsuan.vector.mac.VDot64b
+ 
+ class VIMacSrcTypeModule extends VecSrcTypeModule {
+ 
+@@ -36,10 +37,18 @@ class VIMacSrcTypeModule extends VecSrcTypeModule {
+ 
+   private val widenIllegal = widen && vsewX2 === VSew.e8
+ 
+-  io.out.illegal := widenIllegal
+-  io.out.vs2Type := vs2Type
+-  io.out.vs1Type := vs1Type
+-  io.out.vdType  := vdType
++  // vdot.vv: sources are packed int8 (e8, signed), destination is int32 (e32).
++  // The instruction requires vsew == e32 (SEW refers to the destination element).
++  private val isDot = VimacType.getOpcode(fuOpType) === VimacOpcode.vdot
++  private val dotIllegal = isDot && vsew =/= VSew.e32
++  private val dotVs2Type = Cat(0.U(1.W), 1.U(1.W), VSew.e8)
++  private val dotVs1Type = Cat(0.U(1.W), 1.U(1.W), VSew.e8)
++  private val dotVdType  = Cat(0.U(1.W), 1.U(1.W), VSew.e32)
++
++  io.out.illegal := widenIllegal || dotIllegal
++  io.out.vs2Type := Mux(isDot, dotVs2Type, vs2Type)
++  io.out.vs1Type := Mux(isDot, dotVs1Type, vs1Type)
++  io.out.vdType  := Mux(isDot, dotVdType,  vdType)
+ }
+ 
+ class VIMacU(cfg: FuConfig)(implicit p: Parameters) extends VecPipedFuncUnit(cfg) {
+@@ -62,6 +71,7 @@ class VIMacU(cfg: FuConfig)(implicit p: Parameters) extends VecPipedFuncUnit(cfg
+   private val vs1Split = Module(new VecDataSplitModule(dataWidth, dataWidthOfDataModule))
+   private val oldVdSplit  = Module(new VecDataSplitModule(dataWidth, dataWidthOfDataModule))
+   private val vimacs = Seq.fill(numVecModule)(Module(new VIMac64b))
++  private val vdots  = Seq.fill(numVecModule)(Module(new VDot64b))
+   private val mgu = Module(new Mgu(dataWidth))
+ 
+   /**
+@@ -120,13 +130,29 @@ class VIMacU(cfg: FuConfig)(implicit p: Parameters) extends VecPipedFuncUnit(cfg
+       mod.io.isFixP      := VimacOpcode.isFixP(opcode)
+   }
+ 
++  /**
++    * [[vdots]]' in connection (vdot.vv custom instruction).
++    * Note: exchangeVs2Vd is false for vdot (opcode b111), so vs2 and oldVd
++    * keep their natural roles: sources are vs1/vs2, accumulator is oldVd.
++    */
++  vdots.zipWithIndex.foreach {
++    case (mod, i) =>
++      mod.io.fire  := io.in.valid
++      mod.io.vs1   := vs1VecUsed(i)
++      mod.io.vs2   := vs2VecUsed(i)
++      mod.io.oldVd := oldVdVecUsed(i)
++  }
++
+   /**
+     * [[mgu]]'s in connection
+     */
+-  private val outVd = Cat(vimacs.reverse.map(_.io.vd))
++  private val outIsDot = VimacOpcode.isDot(VimacType.getOpcode(outCtrl.fuOpType))
++  private val outVd = Mux(outIsDot,
++    Cat(vdots.reverse.map(_.io.vd)),
++    Cat(vimacs.reverse.map(_.io.vd)))
+   private val outFormat = VimacType.getFormat(outCtrl.fuOpType)
+   private val outWiden = outFormat === VimacType.FMT.VVW
+-  private val outVxsat = Cat(vimacs.reverse.map(_.io.vxsat))
++  private val outVxsat = Mux(outIsDot, 0.U, Cat(vimacs.reverse.map(_.io.vxsat)))
+ 
+   private val outEew = Mux(outWiden, outVecCtrl.vsew + 1.U, outVecCtrl.vsew)
+   mgu.io.in.vd := outVd
+diff --git a/yunsuan b/yunsuan
+--- a/yunsuan
++++ b/yunsuan
+@@ -1 +1 @@
+-Subproject commit cadd3c2f43096e253d61296b33ac697be8354e29
++Subproject commit cadd3c2f43096e253d61296b33ac697be8354e29-dirty

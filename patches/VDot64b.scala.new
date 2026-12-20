@@ -1,0 +1,52 @@
+package yunsuan.vector.mac
+
+import chisel3._
+import chisel3.util._
+import yunsuan.util._
+
+/** 64-bit vector dot-product unit for the custom `vdot.vv` instruction.
+  *
+  * Semantics (per 64-bit lane, SEW=32):
+  *   vd[31:0]  (int32) += dot4(int8 x 4: vs2(31:0),  vs1(31:0))
+  *   vd[63:32] (int32) += dot4(int8 x 4: vs2(63:32), vs1(63:32))
+  *
+  * Pipeline matches VIMac64b (fire -> S1 -> S2) so both units can run in
+  * parallel inside the VIMacU wrapper and the wrapper selects the result.
+  */
+class VDot64b extends Module {
+  val io = IO(new Bundle {
+    val fire = Input(Bool())
+    val vs1 = Input(UInt(64.W))
+    val vs2 = Input(UInt(64.W))
+    val oldVd = Input(UInt(64.W))
+    val vd = Output(UInt(64.W))
+  })
+
+  val fire = io.fire
+  val fireS1 = GatedValidRegNext(fire)
+
+  /** dot4 of two 32-bit words, each packing 4 signed int8 lanes.
+    * NOTE: use `+&` (expanding add) — Chisel `+` wraps at max operand width,
+    * which would truncate the 4-product sum to 16 bits (overflow at |dot4|>32767).
+    */
+  def dot4(a: UInt, b: UInt): SInt = {
+    require(a.getWidth == 32 && b.getWidth == 32)
+    Seq.tabulate(4)(i => a(8 * i + 7, 8 * i).asSInt * b(8 * i + 7, 8 * i).asSInt).reduce(_ +& _)
+  }
+
+  // Stage 0: combinational products + tree add + accumulate into old vd.
+  // `+&` keeps the 33rd (carry) bit; `.asUInt` then truncates back to 32 bits,
+  // giving correct int32 wraparound semantics.
+  val sumLo = (io.oldVd(31, 0).asSInt +& dot4(io.vs2(31, 0), io.vs1(31, 0))).asUInt(31, 0).asSInt
+  val sumHi = (io.oldVd(63, 32).asSInt +& dot4(io.vs2(63, 32), io.vs1(63, 32))).asUInt(31, 0).asSInt
+
+  // Stage 0 -> S1 registers
+  val sumLoS1 = RegEnable(sumLo.asUInt, fire)
+  val sumHiS1 = RegEnable(sumHi.asUInt, fire)
+
+  // S1 -> S2 registers (match VIMac64b output timing)
+  val sumLoS2 = RegEnable(sumLoS1, fireS1)
+  val sumHiS2 = RegEnable(sumHiS1, fireS1)
+
+  io.vd := Cat(sumHiS2, sumLoS2)
+}

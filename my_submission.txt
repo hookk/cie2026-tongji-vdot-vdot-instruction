@@ -1,0 +1,10 @@
+team-name: <你的团队名称>
+repo-url: https://github.com/<你的用户名>/<你的公有仓库>.git
+github-username: <你的GitHub用户名>
+contact-email: <你的邮箱>
+project-description: 基于香山昆明湖处理器的自定义向量点积指令vdot.vv设计与实现，含RTL执行单元、NEMU参考模型扩展与DiffTest全流程验证。
+# 可选信息
+team-members: <成员(角色)>
+university: <学校/单位>
+advisor: <指导老师>
+notes: 基于kunminghu-v3主线实现（赛题原定V2，向量通路一致，补丁可平移）。验证环境：Verilator emu + NEMU DiffTest对拍全绿。
